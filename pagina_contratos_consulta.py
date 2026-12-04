@@ -3,14 +3,15 @@ import pandas as pd
 from bson import ObjectId
 
 from data.contratos import (
-    get_contratos_col, usuario_atual, tem_acesso, is_admin,
+    get_contratos_col, usuario_atual, tem_acesso, is_admin, ve_todos, pode_editar,
     TIPOS_SOLUCAO, MOEDAS, PERIODICIDADES, STATUS_CONTRATO, STATUS_PARCELA, TIPOS_CONTATO,
     listar_contratos, obter_contrato, atualizar_contrato, atualizar_item, registrar_renovacao, anexar_invoice,
     montar_item, validar_item, calcular_margem, gerar_parcelas, totais_por_moeda, numero_existe,
     enviar_arquivo_drive, nome_seguro, listar_account_managers,
     fmt_data, fmt_moeda, link_drive, to_dt, to_date, somar_meses,
+    listar_ferramentas, get_leads_col, contatos_da_empresa,
 )
-from pagina_contratos_novo import editor_itens
+from pagina_contratos_novo import editor_itens, linha_item_vazia, seletor_cliente, bloco_contatos
 
 
 # ================================================================
@@ -47,7 +48,7 @@ def _lista(col, db):
         filtro["$or"] = [{"cliente.nome": rx}, {"numero_contrato": rx}]
     if status != "Todos":
         filtro["status"] = status
-    if is_admin():
+    if ve_todos():
         ams = listar_account_managers(db)
         nomes = {a["username"]: a["nome"] for a in ams}
         am = c3.selectbox("Account manager", ["Todos"] + list(nomes), format_func=lambda x: nomes.get(x, x))
@@ -122,9 +123,45 @@ def _cabecalho(c: dict):
             i += 3
 
 
-def _aba_dados(col, db, c: dict):
-    contatos = c.get("cliente", {}).get("contatos", {})
-    with st.form(f"dados_{c['_id']}"):
+def _tabela_contatos(contatos: dict):
+    st.dataframe(pd.DataFrame([{
+        "Contato": t,
+        "Nome": contatos.get(k, {}).get("nome"),
+        "Cargo": contatos.get(k, {}).get("cargo"),
+        "E-mail": contatos.get(k, {}).get("email"),
+        "Telefone": contatos.get(k, {}).get("telefone"),
+    } for k, t in TIPOS_CONTATO.items()]), use_container_width=True, hide_index=True)
+
+
+def _aba_dados(col, db, c: dict, editavel: bool):
+    cid = str(c["_id"])
+    cliente_atual = c.get("cliente", {})
+    contatos_atuais = cliente_atual.get("contatos", {})
+
+    if not editavel:
+        st.markdown(f"**Cliente:** {cliente_atual.get('nome')}")
+        _tabela_contatos(contatos_atuais)
+        if c.get("observacoes"):
+            st.markdown(f"**Observações:** {c['observacoes']}")
+        return
+
+    st.markdown("**Cliente**")
+    cliente_nome = seletor_cliente(db, key=f"dados_cliente_{cid}", atual=cliente_atual.get("nome"))
+    if not cliente_nome:
+        st.info("Escolha o cliente.")
+        return
+    mudou_cliente = cliente_nome.lower() != (cliente_atual.get("nome") or "").lower()
+    contatos_lead = contatos_da_empresa(get_leads_col(db), cliente_nome, st.session_state.get("leads_cache_bust", 0))
+
+    st.markdown("**Contatos**")
+    contatos = bloco_contatos(
+        contatos_lead,
+        prefixo=f"dados_{cid}_{nome_seguro(cliente_nome)}",
+        atuais={} if mudou_cliente else contatos_atuais,
+    )
+
+    with st.form(f"dados_{cid}"):
+        st.markdown("**Contrato**")
         c1, c2, c3 = st.columns(3)
         numero = c1.text_input("Número do contrato", value=c.get("numero_contrato", "")).strip()
         status = c2.selectbox("Status", STATUS_CONTRATO, index=STATUS_CONTRATO.index(c.get("status", "Ativo")))
@@ -144,23 +181,12 @@ def _aba_dados(col, db, c: dict):
         else:
             novo_am = am
 
-        cliente_nome = st.text_input("Nome do cliente", value=c.get("cliente", {}).get("nome", "")).strip()
-        novos_contatos = {}
-        for k, titulo in TIPOS_CONTATO.items():
-            atual = contatos.get(k, {})
-            st.markdown(f"**{titulo}**")
-            x1, x2, x3 = st.columns(3)
-            novos_contatos[k] = {
-                "nome": x1.text_input("Nome", value=atual.get("nome", ""), key=f"{c['_id']}_{k}_n").strip(),
-                "email": x2.text_input("E-mail", value=atual.get("email", ""), key=f"{c['_id']}_{k}_e").strip().lower(),
-                "telefone": x3.text_input("Telefone", value=atual.get("telefone", ""), key=f"{c['_id']}_{k}_t").strip(),
-            }
         observacoes = st.text_area("Observações", value=c.get("observacoes", ""))
-        salvar = st.form_submit_button("💾 Salvar dados")
+        salvar = st.form_submit_button("💾 Salvar dados e contatos")
 
     if salvar:
-        if not numero or not cliente_nome:
-            st.error("Número do contrato e nome do cliente são obrigatórios.")
+        if not numero:
+            st.error("Número do contrato é obrigatório.")
             return
         if numero != c.get("numero_contrato") and numero_existe(col, numero):
             st.error(f"Já existe um contrato com o número {numero}.")
@@ -169,20 +195,20 @@ def _aba_dados(col, db, c: dict):
             "numero_contrato": numero,
             "status": status,
             "data_fechamento": to_dt(fechamento),
-            "cliente": {"nome": cliente_nome, "contatos": novos_contatos},
+            "cliente": {"nome": cliente_nome, "contatos": contatos},
             "observacoes": observacoes.strip(),
         }
         if is_admin():
             sets["account_manager"] = novo_am
         if atualizar_contrato(col, c["_id"], {"$set": sets}):
             st.session_state["contrato_flash"] = "Dados atualizados."
-            # se o admin transferiu para outro AM, o contrato continua visível só para ele/admin
             st.rerun()
         else:
             st.error("Não foi possível atualizar o contrato.")
 
 
-def _aba_solucoes(col, c: dict):
+def _aba_solucoes(col, db, c: dict, editavel: bool):
+    ferramentas = listar_ferramentas(db)
     itens = c.get("itens", [])
     if itens:
         st.dataframe(
@@ -211,6 +237,9 @@ def _aba_solucoes(col, c: dict):
     else:
         st.info("Nenhuma solução cadastrada.")
 
+    if not editavel:
+        return
+
     # ---------- Editar uma solução ----------
     if itens:
         with st.expander("✏️ Editar solução"):
@@ -222,7 +251,10 @@ def _aba_solucoes(col, c: dict):
                 x1, x2, x3 = st.columns(3)
                 tipo = x1.selectbox("Tipo", TIPOS_SOLUCAO, index=TIPOS_SOLUCAO.index(it.get("tipo", "Produto")))
                 descricao = x2.text_input("Solução", value=it.get("descricao", ""))
-                fabricante = x3.text_input("Fabricante", value=it.get("fabricante", ""))
+                fab_atual = it.get("fabricante") or ""
+                opcoes_fab = [""] + ferramentas + ([fab_atual] if fab_atual and fab_atual not in ferramentas else [])
+                fabricante = x3.selectbox("Fabricante / ferramenta", opcoes_fab, index=opcoes_fab.index(fab_atual),
+                                          format_func=lambda x: x or "—")
                 y1, y2, y3 = st.columns(3)
                 moeda = y1.selectbox("Moeda", MOEDAS, index=MOEDAS.index(it.get("moeda", "BRL")))
                 valor = y2.number_input("Valor de venda", min_value=0.0, value=float(it.get("valor_venda") or 0), format="%.2f")
@@ -278,11 +310,8 @@ def _aba_solucoes(col, c: dict):
     with st.expander("➕ Incluir solução (ex.: serviço contratado depois)"):
         ver = st.session_state.setdefault(f"add_item_ver_{c['_id']}", 0)
         with st.form(f"add_item_{c['_id']}_{ver}"):
-            novo_df = editor_itens(pd.DataFrame([{
-                "tipo": "Serviço", "descricao": "", "fabricante": "", "moeda": "BRL",
-                "valor_venda": 0.0, "margem_pct": 0.0, "periodicidade": "Anual",
-                "inicio_faturamento": pd.Timestamp.today().date(), "num_parcelas": 1,
-            }]), key=f"add_item_editor_{c['_id']}_{ver}")
+            novo_df = editor_itens(pd.DataFrame([linha_item_vazia("Serviço")]),
+                                   key=f"add_item_editor_{c['_id']}_{ver}", ferramentas=ferramentas)
             incluir = st.form_submit_button("➕ Incluir")
         if incluir:
             linhas = [r for r in novo_df.to_dict("records") if (r.get("descricao") or "").strip()]
@@ -299,19 +328,29 @@ def _aba_solucoes(col, c: dict):
                     st.rerun()
 
 
-def _aba_faturamento(col, c: dict):
+def _aba_faturamento(col, c: dict, editavel: bool):
     itens = c.get("itens", [])
     if not itens:
         st.info("Cadastre uma solução para ver o faturamento.")
         return
 
-    st.caption("Edite datas, valores e status das parcelas. Linhas podem ser incluídas ou removidas.")
+    if editavel:
+        st.caption("Edite datas, valores e status das parcelas. Linhas podem ser incluídas ou removidas.")
     for it in itens:
         moeda = it.get("moeda", "BRL")
         st.markdown(f"**{it.get('tipo')} — {it.get('descricao')}** · {it.get('periodicidade')} · {fmt_moeda(it.get('valor_venda'), moeda)}")
 
         df = pd.DataFrame(it.get("parcelas") or [], columns=["data", "valor", "status"])
         df["data"] = pd.to_datetime(df["data"]).dt.date
+
+        if not editavel:
+            st.dataframe(df, hide_index=True, use_container_width=True, column_config={
+                "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                "valor": st.column_config.NumberColumn(f"Valor ({moeda})", format="%.2f"),
+                "status": "Status",
+            })
+            st.markdown("---")
+            continue
 
         with st.form(f"parc_{it['item_id']}"):
             ed = st.data_editor(
@@ -347,7 +386,7 @@ def _aba_faturamento(col, c: dict):
         st.markdown("---")
 
 
-def _aba_invoices(col, c: dict):
+def _aba_invoices(col, c: dict, editavel: bool):
     itens = c.get("itens", [])
     if not itens:
         st.info("Cadastre uma solução para anexar invoices do fornecedor.")
@@ -374,6 +413,8 @@ def _aba_invoices(col, c: dict):
     else:
         st.info("Nenhuma invoice anexada.")
 
+    if not editavel:
+        return
     st.markdown("**➕ Anexar invoice do fornecedor**")
     ver = st.session_state.setdefault(f"inv_ver_{c['_id']}", 0)
     with st.form(f"inv_{c['_id']}_{ver}"):
@@ -406,25 +447,26 @@ def _aba_invoices(col, c: dict):
             st.error("Não foi possível anexar a invoice.")
 
 
-def _aba_renovacoes(col, c: dict):
+def _aba_renovacoes(col, c: dict, editavel: bool):
     atual = c.get("data_renovacao")
     st.markdown(f"Próxima renovação: **{fmt_data(atual)}**")
 
-    base = to_dt(atual) or to_dt(pd.Timestamp.today())
-    with st.form(f"renov_{c['_id']}"):
-        x1, x2 = st.columns([1, 2])
-        nova = x1.date_input("Nova data de renovação", value=somar_meses(base, 12).date(), format="DD/MM/YYYY")
-        obs = x2.text_input("Observação (reajuste, novo prazo, mudanças...)")
-        registrar = st.form_submit_button("🔁 Registrar renovação")
-    st.caption("O contrato continua o mesmo; a data de renovação é atualizada e o registro fica no histórico abaixo. "
-               "Parcelas do novo ciclo podem ser incluídas na aba Faturamento.")
+    if editavel:
+        base = to_dt(atual) or to_dt(pd.Timestamp.today())
+        with st.form(f"renov_{c['_id']}"):
+            x1, x2 = st.columns([1, 2])
+            nova = x1.date_input("Nova data de renovação", value=somar_meses(base, 12).date(), format="DD/MM/YYYY")
+            obs = x2.text_input("Observação (reajuste, novo prazo, mudanças...)")
+            registrar = st.form_submit_button("🔁 Registrar renovação")
+        st.caption("O contrato continua o mesmo; a data de renovação é atualizada e o registro fica no histórico abaixo. "
+                   "Parcelas do novo ciclo podem ser incluídas na aba Faturamento.")
 
-    if registrar:
-        if registrar_renovacao(col, c, nova, obs):
-            st.session_state["contrato_flash"] = "Renovação registrada."
-            st.rerun()
-        else:
-            st.error("Não foi possível registrar a renovação.")
+        if registrar:
+            if registrar_renovacao(col, c, nova, obs):
+                st.session_state["contrato_flash"] = "Renovação registrada."
+                st.rerun()
+            else:
+                st.error("Não foi possível registrar a renovação.")
 
     hist = c.get("renovacoes", [])
     if hist:
@@ -440,7 +482,7 @@ def _aba_renovacoes(col, c: dict):
         st.info("Nenhuma renovação registrada ainda.")
 
 
-def _aba_anexos(col, c: dict):
+def _aba_anexos(col, c: dict, editavel: bool):
     anexos = c.get("anexos_contrato", [])
     if anexos:
         st.dataframe(pd.DataFrame([{
@@ -453,6 +495,8 @@ def _aba_anexos(col, c: dict):
     else:
         st.info("Nenhum contrato anexado.")
 
+    if not editavel:
+        return
     ver = st.session_state.setdefault(f"anexo_ver_{c['_id']}", 0)
     with st.form(f"anexo_{c['_id']}_{ver}"):
         arquivo = st.file_uploader("Anexar contrato / aditivo", type=["pdf", "png", "jpg", "jpeg"])
@@ -486,19 +530,22 @@ def _detalhe(col, db, contrato_id: str):
         return
 
     _cabecalho(c)
+    editavel = pode_editar(c)
+    if not editavel:
+        st.info(f"👁️ Somente leitura — contrato de {c.get('account_manager', {}).get('nome')}.")
     abas = st.tabs(["📋 Dados", "🧩 Soluções", "💰 Faturamento", "🧾 Invoices fornecedor", "🔁 Renovações", "📎 Anexos"])
     with abas[0]:
-        _aba_dados(col, db, c)
+        _aba_dados(col, db, c, editavel)
     with abas[1]:
-        _aba_solucoes(col, c)
+        _aba_solucoes(col, db, c, editavel)
     with abas[2]:
-        _aba_faturamento(col, c)
+        _aba_faturamento(col, c, editavel)
     with abas[3]:
-        _aba_invoices(col, c)
+        _aba_invoices(col, c, editavel)
     with abas[4]:
-        _aba_renovacoes(col, c)
+        _aba_renovacoes(col, c, editavel)
     with abas[5]:
-        _aba_anexos(col, c)
+        _aba_anexos(col, c, editavel)
 
 
 # ================================================================

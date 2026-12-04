@@ -84,7 +84,7 @@ with st.sidebar:
                 st.session_state["page"] = "dashboard_leads"
 
     # ------ Contratos ------
-    if user_role in ["admin", "account"]:
+    if user_role in ["admin", "account", "viewer"]:
         with st.expander("📝 Contratos"):
             if st.button("Novo contrato", use_container_width=True, key="btn_contratos_novo"):
                 st.session_state["page"] = "contratos_novo"
@@ -169,7 +169,7 @@ elif page == "dashboard_leads":
         
 # ------ Contratos ------
 elif page in ("contratos_novo", "contratos_consulta", "contratos_agenda"):
-    if user_role in ["admin", "account"]:
+    if user_role in ["admin", "account", "viewer"]:
         if page == "contratos_novo":
             pagina_contratos_novo(db)
         elif page == "contratos_consulta":

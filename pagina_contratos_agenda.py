@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from bson import ObjectId
 
 from data.contratos import (
-    get_contratos_col, tem_acesso, is_admin, STATUS_PARCELA,
+    get_contratos_col, tem_acesso, ve_todos, pode_editar, usuario_atual, STATUS_PARCELA,
     listar_contratos, obter_contrato, atualizar_item, fmt_moeda, to_dt, to_date,
 )
 
@@ -90,6 +90,7 @@ def _faturamento(col, contratos: list[dict]):
                 if no_mes or (incluir_atrasadas and atrasada):
                     linhas.append({
                         "_cid": str(c["_id"]), "_item": it["item_id"], "_n": p.get("n"),
+                        "_edit": pode_editar(c),
                         "Data": d,
                         "Contrato": c.get("numero_contrato"),
                         "Cliente": c.get("cliente", {}).get("nome"),
@@ -114,9 +115,13 @@ def _faturamento(col, contratos: list[dict]):
         cols[(i + 1) % 4].metric(f"Faturado/pago {moeda}", fmt_moeda(dm[dm["Status"] != "Pendente"]["Valor"].sum(), moeda))
         i += 2
 
-    st.caption("Altere o status direto na tabela e clique em salvar.")
+    if ve_todos() and usuario_atual()["role"] != "admin":
+        st.caption("Altere o status direto na tabela e clique em salvar. "
+                   "Você só consegue alterar parcelas dos seus contratos.")
+    else:
+        st.caption("Altere o status direto na tabela e clique em salvar.")
     visiveis = ["Data", "Contrato", "Cliente", "AM", "Solução", "Moeda", "Valor", "Status"]
-    if not is_admin():
+    if not ve_todos():
         visiveis.remove("AM")
     with st.form("agenda_fat"):
         ed = st.data_editor(
@@ -137,6 +142,8 @@ def _faturamento(col, contratos: list[dict]):
         if mudancas.empty:
             st.info("Nenhuma alteração.")
             return
+        bloqueadas = int((~mudancas["_edit"]).sum())
+        mudancas = mudancas[mudancas["_edit"]]
         # agrupa por contrato/item e regrava as parcelas daquele item
         alteradas = 0
         for (cid, item_id), grp in mudancas.groupby(["_cid", "_item"]):
@@ -153,7 +160,10 @@ def _faturamento(col, contratos: list[dict]):
                     p["status"] = novos[p["n"]]
             if atualizar_item(col, c["_id"], item_id, {"parcelas": parcelas}):
                 alteradas += len(novos)
-        st.session_state["agenda_flash"] = f"{alteradas} parcela(s) atualizada(s)."
+        msg = f"{alteradas} parcela(s) atualizada(s)."
+        if bloqueadas:
+            msg += f" {bloqueadas} alteração(ões) ignorada(s): contrato de outro AM."
+        st.session_state["agenda_flash"] = msg
         st.rerun()
 
 
@@ -170,6 +180,8 @@ def pagina_contratos_agenda(db):
         st.success(flash)
 
     contratos = listar_contratos(col)
+    if ve_todos() and st.checkbox("Mostrar só os meus contratos", key="agenda_so_meus"):
+        contratos = [c for c in contratos if c.get("account_manager", {}).get("username") == usuario_atual()["username"]]
     if not contratos:
         st.info("Nenhum contrato cadastrado.")
         return

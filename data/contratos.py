@@ -3,6 +3,7 @@ Camada de dados do módulo de Contratos.
 
 Regras de acesso (aplicadas em TODAS as leituras e escritas):
 - admin   -> vê e edita todos os contratos
+- viewer  -> (líder comercial) vê todos; edita só os contratos em que é o account manager
 - account -> (AM) vê e edita apenas os contratos em que é o account manager
 - demais  -> sem acesso
 
@@ -36,13 +37,13 @@ Modelo do documento (coleção CenturyData.contratos):
 }
 """
 import os
+import re
 import uuid
 from datetime import date, datetime, timezone
 
 import pandas as pd
 import streamlit as st
 from pymongo.collection import Collection
-from pymongo.database import Database
 
 from utils.auxiliar import upload_to_drive
 
@@ -52,7 +53,11 @@ from utils.auxiliar import upload_to_drive
 DB_NAME = "CenturyData"
 COL_NAME = "contratos"
 
-ROLES_COM_ACESSO = ("admin", "account")
+ROLES_COM_ACESSO = ("admin", "account", "viewer")
+# perfis que podem ser donos de contrato e editam só os próprios
+ROLES_AM = ("account", "viewer")
+# perfis que enxergam os contratos de todos
+ROLES_VEEM_TODOS = ("admin", "viewer")
 
 TIPOS_SOLUCAO = ["Produto", "Serviço"]
 MOEDAS = ["BRL", "USD"]
@@ -78,15 +83,23 @@ TIPOS_CONTATO = {
 # ----------------------------------------------------------------
 # Conexão
 # ----------------------------------------------------------------
+def _client(db):
+    """
+    MongoClient a partir de uma Collection, Database ou do próprio client.
+    Compara pelo nome da classe para aceitar também o mongomock (testes);
+    não usar getattr genérico: no pymongo, db.qualquer_coisa vira uma coleção.
+    """
+    tipo = type(db).__name__
+    if isinstance(db, Collection) or tipo == "Collection":
+        return db.database.client
+    if tipo == "Database":
+        return db.client
+    return db
+
+
 def get_contratos_col(db) -> Collection:
     """Recebe o mesmo `db` que o app passa às páginas (coleção certificados)."""
-    if isinstance(db, Collection):
-        client = db.database.client
-    elif isinstance(db, Database):
-        client = db.client
-    else:
-        client = db
-    col = client[DB_NAME][COL_NAME]
+    col = _client(db)[DB_NAME][COL_NAME]
     _garantir_indices(col)
     return col
 
@@ -124,21 +137,36 @@ def is_admin() -> bool:
     return usuario_atual()["role"] == "admin"
 
 
-def filtro_escopo() -> dict:
+def ve_todos() -> bool:
+    return usuario_atual()["role"] in ROLES_VEEM_TODOS
+
+
+def filtro_escopo(escrita: bool = False) -> dict:
     """
-    Filtro obrigatório em toda consulta. Admin -> {}, AM -> só os dele.
+    Filtro obrigatório em toda consulta.
+    Leitura: admin e viewer -> {}, account -> só os dele.
+    Escrita: admin -> {}, account e viewer -> só os dele.
     Qualquer outro perfil recebe um filtro que nunca casa.
     """
     u = usuario_atual()
     if u["role"] == "admin":
         return {}
-    if u["role"] == "account" and u["username"]:
+    if not escrita and u["role"] in ROLES_VEEM_TODOS:
+        return {}
+    if u["role"] in ROLES_AM and u["username"]:
         return {"account_manager.username": u["username"]}
     return {"_id": {"$exists": False}}
 
 
-def _com_escopo(filtro: dict) -> dict:
-    escopo = filtro_escopo()
+def pode_editar(contrato: dict) -> bool:
+    u = usuario_atual()
+    if u["role"] == "admin":
+        return True
+    return u["role"] in ROLES_AM and contrato.get("account_manager", {}).get("username") == u["username"]
+
+
+def _com_escopo(filtro: dict, escrita: bool = False) -> dict:
+    escopo = filtro_escopo(escrita)
     if not escopo:
         return filtro
     return {"$and": [filtro, escopo]}
@@ -386,7 +414,7 @@ def atualizar_contrato(col: Collection, contrato_id, update: dict) -> bool:
     # AM nunca pode transferir o contrato para outro AM
     if u["role"] != "admin":
         update["$set"].pop("account_manager", None)
-    res = col.update_one(_com_escopo({"_id": contrato_id}), update)
+    res = col.update_one(_com_escopo({"_id": contrato_id}, escrita=True), update)
     return res.matched_count > 0
 
 
@@ -395,14 +423,14 @@ def atualizar_item(col: Collection, contrato_id, item_id: str, campos: dict) -> 
     u = usuario_atual()
     sets["updated_at"] = agora()
     sets["updated_by"] = u["username"]
-    res = col.update_one(_com_escopo({"_id": contrato_id, "itens.item_id": item_id}), {"$set": sets})
+    res = col.update_one(_com_escopo({"_id": contrato_id, "itens.item_id": item_id}, escrita=True), {"$set": sets})
     return res.matched_count > 0
 
 
 def anexar_invoice(col: Collection, contrato_id, item_id: str, registro: dict) -> bool:
     u = usuario_atual()
     res = col.update_one(
-        _com_escopo({"_id": contrato_id, "itens.item_id": item_id}),
+        _com_escopo({"_id": contrato_id, "itens.item_id": item_id}, escrita=True),
         {
             "$push": {"itens.$.invoices_fornecedor": registro},
             "$set": {"updated_at": agora(), "updated_by": u["username"]},
@@ -430,12 +458,75 @@ def registrar_renovacao(col: Collection, contrato: dict, nova_data, observacao: 
 # Usuários
 # ----------------------------------------------------------------
 def listar_account_managers(db) -> list[dict]:
-    """Usuários ativos com role account (e admins, que também podem ser donos)."""
+    """Usuários ativos que podem ser donos de contrato (account, viewer e admin)."""
     users = db["users"].find(
-        {"role": {"$in": ["account", "admin"]}, "ativo": {"$ne": False}},
+        {"role": {"$in": list(ROLES_COM_ACESSO)}, "ativo": {"$ne": False}},
         {"_id": 0, "username": 1, "nome": 1, "role": 1},
     )
     return sorted(
         [{"username": u["username"].lower(), "nome": u.get("nome") or u["username"]} for u in users if u.get("username")],
         key=lambda u: u["nome"],
     )
+
+
+# ----------------------------------------------------------------
+# Ferramentas (mesmo cadastro usado nos certificados)
+# ----------------------------------------------------------------
+def listar_ferramentas(db) -> list[str]:
+    nomes = {(f.get("ferramenta") or "").strip() for f in db["ferramentas"].find({}, {"ferramenta": 1})}
+    return sorted((n for n in nomes if n), key=str.lower)
+
+
+# ----------------------------------------------------------------
+# Clientes e contatos a partir da base de leads (sapinho.leads)
+# ----------------------------------------------------------------
+LEADS_DB, LEADS_COL = "sapinho", "leads"
+
+
+def get_leads_col(db) -> Collection:
+    return _client(db)[LEADS_DB][LEADS_COL]
+
+
+def ultimo_valor(v):
+    """Campos dos leads são listas onde o valor mais recente fica no fim."""
+    if isinstance(v, list):
+        vals = [x for x in v if x not in (None, "")]
+        return vals[-1] if vals else None
+    return v
+
+
+def _txt(v) -> str:
+    v = ultimo_valor(v)
+    return "" if v is None else str(v).strip()
+
+
+@st.cache_data(ttl=300, show_spinner="Carregando empresas dos leads...")
+def listar_empresas_leads(_leads_col, cache_bust: int = 0) -> list[str]:
+    """Empresas distintas (valor mais recente de cada lead), sem duplicar por maiúscula/minúscula."""
+    vistas = {}
+    for d in _leads_col.find({"empresa": {"$exists": True}}, {"empresa": 1}):
+        nome = _txt(d.get("empresa"))
+        if nome:
+            vistas.setdefault(nome.lower(), nome)
+    return sorted(vistas.values(), key=str.lower)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def contatos_da_empresa(_leads_col, empresa: str, cache_bust: int = 0) -> list[dict]:
+    """Leads cuja empresa mais recente é `empresa`."""
+    if not empresa:
+        return []
+    rx = re.compile(f"^{re.escape(empresa.strip())}$", re.IGNORECASE)
+    contatos = []
+    proj = {"empresa": 1, "contato": 1, "email": 1, "celular": 1, "telefone": 1, "cargo": 1}
+    for d in _leads_col.find({"empresa": rx}, proj):
+        if _txt(d.get("empresa")).lower() != empresa.strip().lower():
+            continue  # a empresa bate só num valor antigo do histórico
+        contatos.append({
+            "lead_id": str(d["_id"]),
+            "nome": _txt(d.get("contato")),
+            "email": _txt(d.get("email")).lower(),
+            "telefone": _txt(d.get("celular")) or _txt(d.get("telefone")),
+            "cargo": _txt(d.get("cargo")),
+        })
+    return sorted(contatos, key=lambda c: (c["nome"] or c["email"]).lower())

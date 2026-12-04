@@ -15,6 +15,9 @@ from pagina_relatorios_bdr_operacional import pagina_relatorios_bdr_operacional
 from pagina_upload_leads import pagina_upload_leads
 from pagina_busca_leads import pagina_busca_leads
 from pagina_dashboard_leads import pagina_dashboard_leads
+from pagina_contratos_novo import pagina_contratos_novo
+from pagina_contratos_consulta import pagina_contratos_consulta
+from pagina_contratos_agenda import pagina_contratos_agenda
 
 # ======================
 # Configurações iniciais
@@ -79,6 +82,19 @@ with st.sidebar:
                 
             if st.button("Dashboard leads", use_container_width=True, key="btn_leads_dashboard"):
                 st.session_state["page"] = "dashboard_leads"
+
+    # ------ Contratos ------
+    if user_role in ["admin", "account"]:
+        with st.expander("📝 Contratos"):
+            if st.button("Novo contrato", use_container_width=True, key="btn_contratos_novo"):
+                st.session_state["page"] = "contratos_novo"
+
+            if st.button("Consultar contratos", use_container_width=True, key="btn_contratos_consulta"):
+                st.session_state.pop("contrato_selecionado", None)
+                st.session_state["page"] = "contratos_consulta"
+
+            if st.button("Vencimentos", use_container_width=True, key="btn_contratos_agenda"):
+                st.session_state["page"] = "contratos_agenda"
 
     # ----- Certificados -----
     with st.expander("📁 Certificados"):
@@ -151,6 +167,18 @@ elif page == "dashboard_leads":
     else:
         st.warning("Você não tem permissão para acessar esta aba.")
         
+# ------ Contratos ------
+elif page in ("contratos_novo", "contratos_consulta", "contratos_agenda"):
+    if user_role in ["admin", "account"]:
+        if page == "contratos_novo":
+            pagina_contratos_novo(db)
+        elif page == "contratos_consulta":
+            pagina_contratos_consulta(db)
+        else:
+            pagina_contratos_agenda(db)
+    else:
+        st.warning("Você não tem permissão para acessar esta aba.")
+
 # ----- Certificados -----
 elif page == "upload":
     pagina_upload(user_name, user_area)
